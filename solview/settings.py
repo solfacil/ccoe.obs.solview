@@ -1,6 +1,6 @@
 import os
 from pathlib import Path
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
 
@@ -16,15 +16,18 @@ def _try_load_dotenv():
 _try_load_dotenv()
 
 
+def _default_otlp_exporter_host() -> str:
+    """OTLP_EXPORTER_HOST (se definida e não vazia) → TEMPO_HOST (injetada pelo chart) → "tempo"."""
+    return os.getenv("OTLP_EXPORTER_HOST") or os.getenv("TEMPO_HOST") or "tempo"
+
+
 class TracingSettings(BaseModel):
     """
     Configuração para Tracing SolView.
     """
 
     otlp_exporter_protocol: str = "grpc"
-    otlp_exporter_host: str = os.getenv("OTLP_EXPORTER_HOST", "tempo") or os.getenv(
-        "TEMPO_HOST", "tempo"
-    )
+    otlp_exporter_host: str = Field(default_factory=_default_otlp_exporter_host)
     otlp_exporter_port: int = 4317
     otlp_exporter_http_encrypted: bool = False
     otlp_agent_auth_token: str = ""

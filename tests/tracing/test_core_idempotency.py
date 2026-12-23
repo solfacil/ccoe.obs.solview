@@ -234,6 +234,42 @@ class TestSetupTracerFastAPIIdempotency:
             assert mock_instrumentator.return_value.instrument.call_count == 1
             assert mock_fastapi_instrumentor.return_value.instrument_app.call_count == 1
 
+    def test_setup_tracer_fastapi_respects_excluded_urls_env(
+        self, monkeypatch, reset_tracer_state
+    ):
+        """
+        OTEL_PYTHON_FASTAPI_EXCLUDED_URLS soma-se à lista padrão da solview:
+        as URLs da env deixam de gerar spans e a lista padrão continua excluída.
+        """
+        monkeypatch.setenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "healthcheck,client/.*/info")
+        app = FastAPI()
+
+        with patch("prometheus_fastapi_instrumentator.Instrumentator"), \
+             patch("opentelemetry.instrumentation.fastapi.FastAPIInstrumentor") as mock_fastapi_instrumentor:
+            core.setup_tracer_fastapi(app)
+
+        excluded = mock_fastapi_instrumentor.return_value.instrument_app.call_args.kwargs[
+            "excluded_urls"
+        ].split(",")
+        assert "healthcheck" in excluded
+        assert "client/.*/info" in excluded
+        assert "/metrics|/ready|/info|/docs|/openapi.json|/favicon.ico" in excluded
+
+    def test_setup_tracer_fastapi_default_excluded_urls_without_env(
+        self, monkeypatch, reset_tracer_state
+    ):
+        monkeypatch.delenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", raising=False)
+        app = FastAPI()
+
+        with patch("prometheus_fastapi_instrumentator.Instrumentator"), \
+             patch("opentelemetry.instrumentation.fastapi.FastAPIInstrumentor") as mock_fastapi_instrumentor:
+            core.setup_tracer_fastapi(app)
+
+        assert (
+            mock_fastapi_instrumentor.return_value.instrument_app.call_args.kwargs["excluded_urls"]
+            == "/metrics|/ready|/info|/docs|/openapi.json|/favicon.ico"
+        )
+
     def test_setup_tracer_fastapi_ignores_non_fastapi_apps(self, reset_tracer_state):
         """
         Verifica que setup_tracer_fastapi() ignora apps que não são FastAPI silenciosamente.
