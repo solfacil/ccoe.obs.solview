@@ -17,8 +17,17 @@ from opentelemetry.sdk.trace import Event, ReadableSpan
 from opentelemetry.sdk.trace.export import SpanExporter, SpanExportResult
 from opentelemetry.trace import Status
 
+# O PostgreSQL imprime o valor da coluna cru no DETAIL, inclusive quebras de linha;
+# por isso o DETAIL só termina na próxima linha que o driver, o SQLAlchemy ou o
+# traceback põem depois dele, ou no fim do texto (na dúvida, mascara a mais).
+_DETAIL_END = (
+    r"(?=\n+(?:HINT:|\[SQL:|\[parameters:|\(Background on this error"
+    r"|The above exception was|During handling of the above exception"
+    r"|Traceback \(most recent call last\))|\Z)"
+)
 _REDACTIONS = (
-    (re.compile(r"DETAIL:[^\n]*"), "DETAIL: [REDACTED]"),
+    (re.compile(r"DETAIL:.*?" + _DETAIL_END, re.DOTALL), "DETAIL: [REDACTED]"),
+    # O SQLAlchemy usa repr() nos parâmetros: quebras de linha saem escapadas.
     (re.compile(r"\[parameters:[^\n]*"), "[parameters: REDACTED]"),
 )
 _EXCEPTION_TEXT_ATTRIBUTES = ("exception.message", "exception.stacktrace")
@@ -47,7 +56,63 @@ def _redact_event(event: Event) -> Event:
                 changed = True
     if not changed:
         return event
-    return Event(name=event.name, attributes=attributes, timestamp=event.timestamp)
+    return _RedactedEvent(event, attributes)
+
+
+class _RedactedEvent(Event):
+    """Evento mascarado que mantém a contagem de atributos descartados do original."""
+
+    def __init__(self, original: Event, attributes: dict):
+        super().__init__(
+            name=original.name, attributes=attributes, timestamp=original.timestamp
+        )
+        self._dropped_attributes = original.dropped_attributes
+
+    @property
+    def dropped_attributes(self) -> int:
+        return self._dropped_attributes
+
+
+class _RedactedSpan(ReadableSpan):
+    """Span mascarado que mantém as contagens de descartes do original.
+
+    O ``ReadableSpan`` só conta descartes quando recebe as estruturas limitadas do SDK
+    (``BoundedAttributes``/``BoundedList``); reconstruído, contaria zero e o Tempo
+    deixaria de mostrar que o span de erro perdeu atributos, eventos ou links.
+    """
+
+    def __init__(self, original: ReadableSpan, status: Status, events: tuple):
+        super().__init__(
+            name=original.name,
+            context=original.context,
+            parent=original.parent,
+            resource=original.resource,
+            attributes=original.attributes,
+            events=events,
+            links=original.links,
+            kind=original.kind,
+            status=status,
+            start_time=original.start_time,
+            end_time=original.end_time,
+            instrumentation_scope=original.instrumentation_scope,
+        )
+        self._dropped_counts = (
+            original.dropped_attributes,
+            original.dropped_events,
+            original.dropped_links,
+        )
+
+    @property
+    def dropped_attributes(self) -> int:
+        return self._dropped_counts[0]
+
+    @property
+    def dropped_events(self) -> int:
+        return self._dropped_counts[1]
+
+    @property
+    def dropped_links(self) -> int:
+        return self._dropped_counts[2]
 
 
 def redact_span(span: ReadableSpan) -> ReadableSpan:
@@ -58,19 +123,8 @@ def redact_span(span: ReadableSpan) -> ReadableSpan:
     events_changed = any(new is not old for new, old in zip(events, span.events))
     if redacted_description == description and not events_changed:
         return span
-    return ReadableSpan(
-        name=span.name,
-        context=span.context,
-        parent=span.parent,
-        resource=span.resource,
-        attributes=span.attributes,
-        events=events,
-        links=span.links,
-        kind=span.kind,
-        status=Status(span.status.status_code, redacted_description),
-        start_time=span.start_time,
-        end_time=span.end_time,
-        instrumentation_scope=span.instrumentation_scope,
+    return _RedactedSpan(
+        span, Status(span.status.status_code, redacted_description), events
     )
 
 

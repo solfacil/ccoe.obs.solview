@@ -8,10 +8,10 @@ O formato é baseado em [Keep a Changelog](https://keepachangelog.com/pt-BR/1.0.
 
 ## [2.3.3] - 2026-12-23
 ### 🔒 Segurança
-- **Dados pessoais em spans de erro** — o exportador OTLP configurado por `setup_tracer_provider()` passa a ser envolvido pelo `RedactingSpanExporter` (`solview.tracing.redaction`), que mascara `DETAIL: ...` (linha do PostgreSQL com os valores da linha, ex.: `Failing row contains (...)`) e `[parameters: ...]` (parâmetros do SQLAlchemy) em `status.description`, `exception.message` e `exception.stacktrace` antes do envio. Cobre os decoradores da solview, o `use_span` do SDK e os instrumentadores FastAPI e SQLAlchemy. `exception.type` e o restante da mensagem são preservados.
+- **Dados pessoais em spans de erro** — o exportador OTLP configurado por `setup_tracer_provider()` passa a ser envolvido pelo `RedactingSpanExporter` (`solview.tracing.redaction`), que mascara `DETAIL: ...` (linha do PostgreSQL com os valores da linha, ex.: `Failing row contains (...)`) e `[parameters: ...]` (parâmetros do SQLAlchemy) em `status.description`, `exception.message` e `exception.stacktrace` antes do envio. O `DETAIL:` é mascarado até a próxima linha do driver, do SQLAlchemy ou do traceback (`HINT:`, `[SQL:`, `[parameters:`, `(Background on this error`, exceção encadeada) ou até o fim do texto, porque o PostgreSQL imprime o valor da coluna com as quebras de linha. Cobre os decoradores da solview, o `use_span` do SDK e os instrumentadores FastAPI e SQLAlchemy. `exception.type`, o restante da mensagem e as contagens de atributos, eventos e links descartados do span são preservados.
 
 ### 🐛 Corrigido
-- **`TEMPO_HOST`** — `otlp_exporter_host` usa `OTLP_EXPORTER_HOST` só quando definida e não vazia; senão `TEMPO_HOST` (injetada pelo chart padrão); senão `"tempo"`. Antes, o default `"tempo"` impedia a leitura de `TEMPO_HOST`. O valor passa a ser lido na criação do `TracingSettings`, não no import do módulo.
+- **`TEMPO_HOST`** — `otlp_exporter_host` usa `OTLP_EXPORTER_HOST` só quando definida e não vazia; senão `TEMPO_HOST` (injetada pelo chart padrão); senão `"tempo"`. Antes, o default `"tempo"` impedia a leitura de `TEMPO_HOST`.
 - **`OTEL_PYTHON_FASTAPI_EXCLUDED_URLS`** — `setup_tracer_fastapi()` soma as URLs da variável (regexes separadas por vírgula) à lista padrão (`/metrics|/ready|/info|/docs|/openapi.json|/favicon.ico`). Antes, a lista fixa fazia o instrumentador ignorar a variável e `/healthcheck` gerava traces.
 
 ### ⚠️ Ao atualizar

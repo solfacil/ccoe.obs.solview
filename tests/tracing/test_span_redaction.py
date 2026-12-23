@@ -11,10 +11,13 @@ import asyncio
 from unittest.mock import patch
 
 import pytest
+from opentelemetry.sdk.trace import SpanLimits, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import Link
 
 import solview.tracing.core as core
+import solview.tracing.redaction as core_redaction
 from solview.config import setup_settings
 from solview.instrumentation.business import business_operation_instrumentation
 from solview.settings import SolviewSettings
@@ -105,3 +108,97 @@ def test_exported_span_has_no_postgres_detail(monkeypatch, reset_tracer_state):
     assert "violates not-null constraint" in span.status.description
     assert "DETAIL: [REDACTED]" in span.status.description
     assert "[parameters: REDACTED]" in span.status.description
+
+
+def test_redact_text_masks_detail_value_with_line_break():
+    # O PostgreSQL imprime o valor da coluna cru: uma quebra de linha no valor não
+    # pode encerrar o mascaramento no meio do DETAIL.
+    message = (
+        '(asyncpg.exceptions.NotNullViolationError) null value in column "birth_date"\n'
+        "DETAIL:  Failing row contains (FULANO DE TAL, RUA FICTICIA 1\n"
+        "APTO 2 00000000000, null).\n"
+        "[SQL: INSERT INTO person (name, address) VALUES ($1, $2)]\n"
+        "[parameters: ('FULANO DE TAL', 'RUA FICTICIA 1\\nAPTO 2 00000000000')]\n"
+        "(Background on this error at: https://sqlalche.me/e/20/gkpj)"
+    )
+
+    redacted = core_redaction.redact_text(message)
+
+    for leak in ("FULANO", "RUA FICTICIA", "APTO 2", "00000000000"):
+        assert leak not in redacted, f"{leak!r} vazou: {redacted!r}"
+    assert "DETAIL: [REDACTED]" in redacted
+    assert "[SQL: INSERT INTO person" in redacted
+    assert "[parameters: REDACTED]" in redacted
+    assert "(Background on this error" in redacted
+
+
+def test_redact_text_masks_detail_in_chained_stacktrace():
+    # No stacktrace, a exceção do asyncpg vem antes da do SQLAlchemy; o mascaramento
+    # do DETAIL termina onde começa a exceção seguinte.
+    stacktrace = (
+        "Traceback (most recent call last):\n"
+        '  File "app.py", line 1, in <module>\n'
+        "asyncpg.exceptions.NotNullViolationError: null value\n"
+        "DETAIL:  Failing row contains (FULANO DE TAL,\n00000000000).\n"
+        "\n"
+        "The above exception was the direct cause of the following exception:\n"
+        "\n"
+        "Traceback (most recent call last):\n"
+        '  File "app.py", line 2, in <module>\n'
+        "sqlalchemy.exc.IntegrityError: (IntegrityError) null value\n"
+        "DETAIL:  Failing row contains (FULANO DE TAL,\n00000000000).\n"
+    )
+
+    redacted = core_redaction.redact_text(stacktrace)
+
+    assert "FULANO" not in redacted and "00000000000" not in redacted, redacted
+    assert "The above exception was the direct cause" in redacted
+    assert "sqlalchemy.exc.IntegrityError" in redacted
+
+
+def test_redacted_span_keeps_dropped_counts():
+    # Mascarar não pode apagar a informação de que o span perdeu atributos,
+    # eventos ou links por causa dos limites do SDK.
+    plain = InMemorySpanExporter()
+    redacted = InMemorySpanExporter()
+    provider = TracerProvider(
+        span_limits=SpanLimits(
+            max_span_attributes=2, max_events=2, max_links=1, max_event_attributes=5
+        )
+    )
+    provider.add_span_processor(SimpleSpanProcessor(plain))
+    provider.add_span_processor(
+        SimpleSpanProcessor(core_redaction.RedactingSpanExporter(redacted))
+    )
+    tracer = provider.get_tracer("test")
+    other = tracer.start_span("other")
+    other_context = other.get_span_context()
+    other.end()
+
+    links = [Link(other_context), Link(other_context)]
+    with tracer.start_as_current_span(
+        "op", links=links, record_exception=False, set_status_on_exception=False
+    ) as span:
+        for i in range(4):
+            span.set_attribute(f"attr.{i}", i)
+        for _ in range(3):
+            span.record_exception(
+                FakeIntegrityError(DB_ERROR_MESSAGE), attributes={"a": 1, "b": 2}
+            )
+
+    original = next(s for s in plain.get_finished_spans() if s.name == "op")
+    exported = next(s for s in redacted.get_finished_spans() if s.name == "op")
+
+    assert exported is not original, "o span deveria ter sido mascarado"
+    assert (
+        original.dropped_attributes,
+        original.dropped_events,
+        original.dropped_links,
+    ) == (2, 1, 1)
+    assert exported.dropped_attributes == original.dropped_attributes
+    assert exported.dropped_events == original.dropped_events
+    assert exported.dropped_links == original.dropped_links
+    assert [e.dropped_attributes for e in exported.events] == [
+        e.dropped_attributes for e in original.events
+    ]
+    assert all(e.dropped_attributes == 1 for e in original.events)
