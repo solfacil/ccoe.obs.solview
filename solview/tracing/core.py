@@ -29,6 +29,7 @@ from opentelemetry.exporter.prometheus import PrometheusMetricReader
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.util.http.httplib import HttpClientInstrumentor
 from ..config import get_settings
+from .redaction import RedactingSpanExporter
 
 logger = logging.getLogger("solview.tracing.core")
 
@@ -110,7 +111,9 @@ def setup_tracer_provider() -> TracerProvider:
         http_encrypted=settings.otlp_exporter_http_encrypted,
         agent_auth_token=settings.otlp_agent_auth_token,
     )
-    tracer_provider.add_span_processor(BatchSpanProcessor(exporter))
+    tracer_provider.add_span_processor(
+        BatchSpanProcessor(RedactingSpanExporter(exporter))
+    )
     logger.info(
         "[solview.tracing] Exportador OTLP conectado: %s://%s:%s",
         settings.otlp_exporter_protocol,
@@ -205,6 +208,11 @@ def setup_tracer_fastapi(app: Any) -> None:
     Instrumentator().instrument(app=app).expose(app)
 
     excluded_urls = "/metrics|/ready|/info|/docs|/openapi.json|/favicon.ico"
+    excluded_urls_env = os.getenv("OTEL_PYTHON_FASTAPI_EXCLUDED_URLS", "").strip()
+    if excluded_urls_env:
+        # Formato do OpenTelemetry: regexes separadas por vírgula. A lista padrão
+        # continua excluída, para nenhum serviço passar a traçar mais URLs que antes.
+        excluded_urls = f"{excluded_urls_env},{excluded_urls}"
     FastAPIInstrumentor().instrument_app(
         app=app,
         excluded_urls=excluded_urls,
